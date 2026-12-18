@@ -1,0 +1,49 @@
+name: Build sdhc ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install VS ARM64 tools
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $setup = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+          Start-Process -Wait -FilePath $setup -ArgumentList @(
+            "modify",
+            "--installPath", "`"$vsPath`"",
+            "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+            "--add", "Microsoft.VisualStudio.Component.VC.Runtimes.ARM64.Spectre",
+            "--quiet", "--norestart"
+          )
+
+      - name: Install WDK 10.0.22621
+        shell: pwsh
+        run: |
+          winget install --id Microsoft.WindowsWDK.10.0.22621 --accept-package-agreements --accept-source-agreements --silent
+
+      - name: Build Release ARM64
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
+          msbuild sdhc.sln /t:Build /p:Configuration=Release /p:Platform=ARM64 /p:DriverTargetPlatform=Desktop /p:SignMode=Off /p:SpectreMitigation=false /m
+
+      - name: Collect outputs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Get-ChildItem -Recurse -Include "sdhc.sys","sdhc.inf","sdhc.pdb" | Copy-Item -Destination out -Force
+          Get-ChildItem out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdhc-arm64
+          path: out/
