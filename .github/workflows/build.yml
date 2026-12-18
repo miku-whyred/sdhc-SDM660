@@ -1,4 +1,4 @@
-name: Build sdhc ARM64 (probe)
+name: Build sdhc ARM64 (Win10 + SHA256)
 
 on:
   workflow_dispatch:
@@ -16,13 +16,12 @@ jobs:
         with:
           msbuild-architecture: x64
 
-      - name: Patch sdhc.c (fixes + DriverEntry probe)
+      - name: Patch sdhc.c (bug fixes only, no probe)
         shell: pwsh
         run: |
           $path = "sdhc.c"
           $c = Get-Content -Raw -Path $path
 
-          # Existing bug fixes
           $c = $c -replace 'Capabilities->Supported\.Voltage18V;',  'Capabilities->Supported.Voltage18V = 1;'
           $c = $c -replace 'Capabilities->Supported\.Voltage30V;',  'Capabilities->Supported.Voltage30V = 1;'
           $c = $c -replace 'Capabilities->Supported\.Voltage33V;',  'Capabilities->Supported.Voltage33V = 1;'
@@ -31,17 +30,6 @@ jobs:
           $c = $c -replace 'Capabilities->Supported\.Limit400mA;',  'Capabilities->Supported.Limit400mA = 1;'
           $c = $c -replace 'Capabilities->Supported\.Limit200mA;',  'Capabilities->Supported.Limit200mA = 1;'
           $c = $c -replace 'UCHAR PwrCtl;',                         'UCHAR PwrCtl = 0;'
-
-          # Binary probe: MANUALLY_INITIATED_CRASH (0xE2) at DriverEntry start
-          # Wrapped in if (RegistryPath != NULL) to avoid C4702 unreachable code
-          $needle = 'SDPORT_INITIALIZATION_DATA InitializationData;'
-          if ($c -notmatch [regex]::Escape($needle)) {
-            throw "DriverEntry needle not found!"
-          }
-          $c = $c.Replace(
-            $needle,
-            "if (RegistryPath != NULL) { KeBugCheckEx(0x000000E2, 0x11111111, 0, 0, 0); }`r`n    $needle"
-          )
 
           Set-Content -Path $path -Value $c -NoNewline
           Write-Host "Patched sdhc.c successfully."
@@ -59,7 +47,7 @@ jobs:
           Write-Host "Using WDK $ver"
           "version=$ver" >> $env:GITHUB_OUTPUT
 
-      - name: Build sdhc.sys (ARM64 Release)
+      - name: Build sdhc.sys (ARM64 Release, Win10 19041 ABI)
         shell: pwsh
         run: |
           $ver = "${{ steps.wdk.outputs.version }}"
@@ -68,15 +56,17 @@ jobs:
             /p:Platform=ARM64 `
             /p:TargetPlatformVersion=$ver `
             /p:WindowsTargetPlatformVersion=$ver `
+            /p:NTDDI_VERSION=0x0A000008 `
             /p:TreatWarningAsError=false `
             /p:SpectreMitigation=false `
             /p:WarningLevel=Level3 `
             /p:ApiValidator_Enable=false `
             /p:EnableInfVerif=false `
             /p:InfVerif_Enable=false `
+            /p:SignMode=Off `
             /v:minimal
 
-      - name: Collect outputs
+      - name: Sign sdhc.sys with SHA-256 cert (valid 2020-2040)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
@@ -84,13 +74,38 @@ jobs:
           $inf = Get-ChildItem -Recurse -Filter "sdhc.inf" | Select-Object -First 1
           $cat = Get-ChildItem -Recurse -Filter "sdhc.cat" | Select-Object -First 1
           if (-not $sys) { throw "sdhc.sys not produced!" }
+
           Copy-Item $sys.FullName out\sdhc.sys -Force
           if ($inf) { Copy-Item $inf.FullName out\sdhc.inf -Force }
           if ($cat) { Copy-Item $cat.FullName out\sdhc.cat -Force }
+
+          # Create self-signed SHA-256 code-signing cert valid from 2020 to 2040
+          $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject "CN=whyred-sdhc-test" `
+            -HashAlgorithm SHA256 `
+            -KeyLength 2048 `
+            -NotBefore (Get-Date "2020-01-01") `
+            -NotAfter  (Get-Date "2040-01-01") `
+            -CertStoreLocation "Cert:\CurrentUser\My"
+
+          Export-Certificate -Cert $cert -FilePath out\sdhc.cer -Force | Out-Null
+          $pwd = ConvertTo-SecureString -String "test1234" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath out\sdhc.pfx -Password $pwd | Out-Null
+
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+                      Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+                      Sort-Object FullName -Descending |
+                      Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found!" }
+
+          & $signtool sign /f out\sdhc.pfx /p test1234 /fd SHA256 /v out\sdhc.sys
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed!" }
+          Remove-Item out\sdhc.pfx -Force
           Get-ChildItem out
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sdhc-arm64-probe
+          name: sdhc-arm64-sha256
           path: out/*
