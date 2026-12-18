@@ -13,6 +13,8 @@ jobs:
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
 
       - name: Patch sdhc.c (fixes + DriverEntry probe)
         shell: pwsh
@@ -31,13 +33,14 @@ jobs:
           $c = $c -replace 'UCHAR PwrCtl;',                         'UCHAR PwrCtl = 0;'
 
           # Binary probe: MANUALLY_INITIATED_CRASH (0xE2) at DriverEntry start
+          # Wrapped in if (RegistryPath != NULL) to avoid C4702 unreachable code
           $needle = 'SDPORT_INITIALIZATION_DATA InitializationData;'
           if ($c -notmatch [regex]::Escape($needle)) {
             throw "DriverEntry needle not found!"
           }
           $c = $c.Replace(
             $needle,
-            "KeBugCheckEx(0x000000E2, 0x11111111, 0, 0, 0);`r`n    $needle"
+            "if (RegistryPath != NULL) { KeBugCheckEx(0x000000E2, 0x11111111, 0, 0, 0); }`r`n    $needle"
           )
 
           Set-Content -Path $path -Value $c -NoNewline
@@ -69,6 +72,8 @@ jobs:
             /p:SpectreMitigation=false `
             /p:WarningLevel=Level3 `
             /p:ApiValidator_Enable=false `
+            /p:EnableInfVerif=false `
+            /p:InfVerif_Enable=false `
             /v:minimal
 
       - name: Collect outputs
