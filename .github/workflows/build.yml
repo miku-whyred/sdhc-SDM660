@@ -1,4 +1,4 @@
-name: Build sdhc ARM64 (Win10 + SHA256)
+name: Build sdhc ARM64 (Win10 + SHA256 + Probe)
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ jobs:
         with:
           msbuild-architecture: x64
 
-      - name: Patch sdhc.c (bug fixes only, no probe)
+      - name: Patch sdhc.c (bug fixes + 0xE1/0xE2 probes)
         shell: pwsh
         run: |
           $path = "sdhc.c"
@@ -30,6 +30,22 @@ jobs:
           $c = $c -replace 'Capabilities->Supported\.Limit400mA;',  'Capabilities->Supported.Limit400mA = 1;'
           $c = $c -replace 'Capabilities->Supported\.Limit200mA;',  'Capabilities->Supported.Limit200mA = 1;'
           $c = $c -replace 'UCHAR PwrCtl;',                         'UCHAR PwrCtl = 0;'
+
+          # Probe 1: 0xE1 if SdPortInitialize fails
+          $p1 = 'return SdPortInitialize(DriverObject, RegistryPath, &InitializationData);'
+          if ($c -notmatch [regex]::Escape($p1)) { throw "SdPortInitialize needle not found!" }
+          $c = $c.Replace(
+            $p1,
+            "{ NTSTATUS _st = SdPortInitialize(DriverObject, RegistryPath, &InitializationData); if (!NT_SUCCESS(_st)) { KeBugCheckEx(0x000000E1, (ULONG_PTR)_st, 0, 0, 0); } return _st; }"
+          )
+
+          # Probe 2: 0xE2 when SdhcSlotInitialize is called (ACPI\QCOMF294 matched!)
+          $p2 = 'SdhcExtension = (PSDHC_EXTENSION) PrivateExtension;'
+          if ($c -notmatch [regex]::Escape($p2)) { throw "SdhcSlotInitialize needle not found!" }
+          $c = $c.Replace(
+            $p2,
+            "if (Length != 0) { KeBugCheckEx(0x000000E2, PhysicalBase.LowPart, Length, 0, 0); }`r`n    $p2"
+          )
 
           Set-Content -Path $path -Value $c -NoNewline
           Write-Host "Patched sdhc.c successfully."
@@ -71,15 +87,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
           $sys = Get-ChildItem -Recurse -Filter "sdhc.sys" | Select-Object -First 1
-          $inf = Get-ChildItem -Recurse -Filter "sdhc.inf" | Select-Object -First 1
-          $cat = Get-ChildItem -Recurse -Filter "sdhc.cat" | Select-Object -First 1
           if (-not $sys) { throw "sdhc.sys not produced!" }
-
           Copy-Item $sys.FullName out\sdhc.sys -Force
-          if ($inf) { Copy-Item $inf.FullName out\sdhc.inf -Force }
-          if ($cat) { Copy-Item $cat.FullName out\sdhc.cat -Force }
 
-          # Create self-signed SHA-256 code-signing cert valid from 2020 to 2040
           $cert = New-SelfSignedCertificate `
             -Type CodeSigningCert `
             -Subject "CN=whyred-sdhc-test" `
@@ -89,7 +99,6 @@ jobs:
             -NotAfter  (Get-Date "2040-01-01") `
             -CertStoreLocation "Cert:\CurrentUser\My"
 
-          Export-Certificate -Cert $cert -FilePath out\sdhc.cer -Force | Out-Null
           $pwd = ConvertTo-SecureString -String "test1234" -Force -AsPlainText
           Export-PfxCertificate -Cert $cert -FilePath out\sdhc.pfx -Password $pwd | Out-Null
 
@@ -102,10 +111,9 @@ jobs:
           & $signtool sign /f out\sdhc.pfx /p test1234 /fd SHA256 /v out\sdhc.sys
           if ($LASTEXITCODE -ne 0) { throw "signtool failed!" }
           Remove-Item out\sdhc.pfx -Force
-          Get-ChildItem out
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sdhc-arm64-sha256
+          name: sdhc-arm64-sha256-probe
           path: out/*
