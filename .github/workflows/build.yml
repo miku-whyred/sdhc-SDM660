@@ -54,7 +54,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          Get-ChildItem -Recurse -Include "sdhc.sys","sdhc.inf","sdhc.pdb" | Copy-Item -Destination out -Force
+          Copy-Item "inbox\ARM64\Release\sdhc\*" out -Force
           Get-ChildItem out
 
       - uses: actions/upload-artifact@v4
