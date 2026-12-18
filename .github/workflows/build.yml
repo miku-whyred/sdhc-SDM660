@@ -25,10 +25,16 @@ jobs:
             "--quiet", "--norestart"
           )
 
-      - name: Install WDK 10.0.22621
+      - name: Ensure WDK
         shell: pwsh
         run: |
-          winget install --id Microsoft.WindowsWDK.10.0.22621 --accept-package-agreements --accept-source-agreements --silent
+          $wdk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Filter "ntddk.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($wdk) {
+            Write-Host "WDK already installed: $($wdk.FullName)"
+          } else {
+            Write-Host "Installing WDK via Chocolatey..."
+            choco install windowsdriverkit10 -y --no-progress
+          }
 
       - name: Build Release ARM64
         shell: cmd
