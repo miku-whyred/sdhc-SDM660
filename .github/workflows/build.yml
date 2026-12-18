@@ -32,9 +32,23 @@ jobs:
           if ($wdk) {
             Write-Host "WDK already installed: $($wdk.FullName)"
           } else {
-            Write-Host "Installing WDK via Chocolatey..."
             choco install windowsdriverkit10 -y --no-progress
           }
+
+      - name: Fix sdhc.c bugs (Voltage / CurrentLimit / PwrCtl)
+        shell: pwsh
+        run: |
+          $c = Get-Content sdhc.c -Raw
+          $c = $c -replace 'Capabilities->Supported\.Voltage18V;', 'Capabilities->Supported.Voltage18V = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Voltage30V;', 'Capabilities->Supported.Voltage30V = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Voltage33V;', 'Capabilities->Supported.Voltage33V = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Limit800mA;', 'Capabilities->Supported.Limit800mA = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Limit600mA;', 'Capabilities->Supported.Limit600mA = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Limit400mA;', 'Capabilities->Supported.Limit400mA = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Limit200mA;', 'Capabilities->Supported.Limit200mA = 1;'
+          $c = $c -replace 'UCHAR PwrCtl;', 'UCHAR PwrCtl = 0;'
+          Set-Content sdhc.c $c -NoNewline
+          Select-String -Path sdhc.c -Pattern "Supported\.(Voltage|Limit)|UCHAR PwrCtl"
 
       - name: Disable warnings-as-errors
         shell: pwsh
@@ -59,5 +73,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sdhc-arm64
+          name: sdhc-arm64-fixed
           path: out/
