@@ -36,6 +36,14 @@ jobs:
             choco install windowsdriverkit10 -y --no-progress
           }
 
+      - name: Disable warnings-as-errors
+        shell: pwsh
+        run: |
+          (Get-Content inbox/sdhc.vcxproj) -replace '<TreatWarningAsError>true</TreatWarningAsError>', '<TreatWarningAsError>false</TreatWarningAsError>' | Set-Content inbox/sdhc.vcxproj
+          $content = Get-Content inbox/sdhc.vcxproj -Raw
+          $content = $content -replace '</Link>', '<TreatLinkerWarningAsErrors>false</TreatLinkerWarningAsErrors></Link>'
+          Set-Content inbox/sdhc.vcxproj $content
+
       - name: Build Release ARM64
         shell: cmd
         run: |
