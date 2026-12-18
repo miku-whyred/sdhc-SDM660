@@ -1,77 +1,91 @@
-name: Build sdhc ARM64
+name: Build sdhc ARM64 (probe)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, master]
 
 jobs:
   build:
     runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
 
-      - name: Install VS ARM64 tools
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Patch sdhc.c (fixes + DriverEntry probe)
         shell: pwsh
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -property installationPath
-          $setup = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
-          Start-Process -Wait -FilePath $setup -ArgumentList @(
-            "modify",
-            "--installPath", "`"$vsPath`"",
-            "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
-            "--add", "Microsoft.VisualStudio.Component.VC.Runtimes.ARM64.Spectre",
-            "--quiet", "--norestart"
+          $path = "sdhc.c"
+          $c = Get-Content -Raw -Path $path
+
+          # Existing bug fixes
+          $c = $c -replace 'Capabilities->Supported\.Voltage18V;',  'Capabilities->Supported.Voltage18V = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Voltage30V;',  'Capabilities->Supported.Voltage30V = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Voltage33V;',  'Capabilities->Supported.Voltage33V = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Limit800mA;',  'Capabilities->Supported.Limit800mA = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Limit600mA;',  'Capabilities->Supported.Limit600mA = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Limit400mA;',  'Capabilities->Supported.Limit400mA = 1;'
+          $c = $c -replace 'Capabilities->Supported\.Limit200mA;',  'Capabilities->Supported.Limit200mA = 1;'
+          $c = $c -replace 'UCHAR PwrCtl;',                         'UCHAR PwrCtl = 0;'
+
+          # Binary probe: MANUALLY_INITIATED_CRASH (0xE2) at DriverEntry start
+          $needle = 'SDPORT_INITIALIZATION_DATA InitializationData;'
+          if ($c -notmatch [regex]::Escape($needle)) {
+            throw "DriverEntry needle not found!"
+          }
+          $c = $c.Replace(
+            $needle,
+            "KeBugCheckEx(0x000000E2, 0x11111111, 0, 0, 0);`r`n    $needle"
           )
 
-      - name: Ensure WDK
+          Set-Content -Path $path -Value $c -NoNewline
+          Write-Host "Patched sdhc.c successfully."
+
+      - name: Find WDK version
+        id: wdk
         shell: pwsh
         run: |
-          $wdk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Filter "ntddk.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($wdk) {
-            Write-Host "WDK already installed: $($wdk.FullName)"
-          } else {
-            choco install windowsdriverkit10 -y --no-progress
-          }
+          $inc = "C:\Program Files (x86)\Windows Kits\10\Include"
+          $ver = Get-ChildItem $inc -Directory |
+                 Where-Object { Test-Path (Join-Path $_.FullName "km\sdport.h") } |
+                 Sort-Object Name -Descending |
+                 Select-Object -First 1 -ExpandProperty Name
+          if (-not $ver) { throw "WDK with km\sdport.h not found!" }
+          Write-Host "Using WDK $ver"
+          "version=$ver" >> $env:GITHUB_OUTPUT
 
-      - name: Fix sdhc.c bugs (Voltage / CurrentLimit / PwrCtl)
+      - name: Build sdhc.sys (ARM64 Release)
         shell: pwsh
         run: |
-          $c = Get-Content sdhc.c -Raw
-          $c = $c -replace 'Capabilities->Supported\.Voltage18V;', 'Capabilities->Supported.Voltage18V = 1;'
-          $c = $c -replace 'Capabilities->Supported\.Voltage30V;', 'Capabilities->Supported.Voltage30V = 1;'
-          $c = $c -replace 'Capabilities->Supported\.Voltage33V;', 'Capabilities->Supported.Voltage33V = 1;'
-          $c = $c -replace 'Capabilities->Supported\.Limit800mA;', 'Capabilities->Supported.Limit800mA = 1;'
-          $c = $c -replace 'Capabilities->Supported\.Limit600mA;', 'Capabilities->Supported.Limit600mA = 1;'
-          $c = $c -replace 'Capabilities->Supported\.Limit400mA;', 'Capabilities->Supported.Limit400mA = 1;'
-          $c = $c -replace 'Capabilities->Supported\.Limit200mA;', 'Capabilities->Supported.Limit200mA = 1;'
-          $c = $c -replace 'UCHAR PwrCtl;', 'UCHAR PwrCtl = 0;'
-          Set-Content sdhc.c $c -NoNewline
-          Select-String -Path sdhc.c -Pattern "Supported\.(Voltage|Limit)|UCHAR PwrCtl"
-
-      - name: Disable warnings-as-errors
-        shell: pwsh
-        run: |
-          (Get-Content inbox/sdhc.vcxproj) -replace '<TreatWarningAsError>true</TreatWarningAsError>', '<TreatWarningAsError>false</TreatWarningAsError>' | Set-Content inbox/sdhc.vcxproj
-          $content = Get-Content inbox/sdhc.vcxproj -Raw
-          $content = $content -replace '</Link>', '<TreatLinkerWarningAsErrors>false</TreatLinkerWarningAsErrors></Link>'
-          Set-Content inbox/sdhc.vcxproj $content
-
-      - name: Build Release ARM64
-        shell: cmd
-        run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
-          msbuild sdhc.sln /t:Build /p:Configuration=Release /p:Platform=ARM64 /p:DriverTargetPlatform=Desktop /p:SignMode=Off /p:SpectreMitigation=false /m
+          $ver = "${{ steps.wdk.outputs.version }}"
+          msbuild inbox\sdhc.vcxproj `
+            /p:Configuration=Release `
+            /p:Platform=ARM64 `
+            /p:TargetPlatformVersion=$ver `
+            /p:WindowsTargetPlatformVersion=$ver `
+            /p:TreatWarningAsError=false `
+            /p:SpectreMitigation=false `
+            /p:WarningLevel=Level3 `
+            /p:ApiValidator_Enable=false `
+            /v:minimal
 
       - name: Collect outputs
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          Copy-Item "inbox\ARM64\Release\sdhc\*" out -Force
+          $sys = Get-ChildItem -Recurse -Filter "sdhc.sys" | Select-Object -First 1
+          $inf = Get-ChildItem -Recurse -Filter "sdhc.inf" | Select-Object -First 1
+          $cat = Get-ChildItem -Recurse -Filter "sdhc.cat" | Select-Object -First 1
+          if (-not $sys) { throw "sdhc.sys not produced!" }
+          Copy-Item $sys.FullName out\sdhc.sys -Force
+          if ($inf) { Copy-Item $inf.FullName out\sdhc.inf -Force }
+          if ($cat) { Copy-Item $cat.FullName out\sdhc.cat -Force }
           Get-ChildItem out
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: sdhc-arm64-fixed
-          path: out/
+          name: sdhc-arm64-probe
+          path: out/*
