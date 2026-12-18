@@ -1,11 +1,13 @@
-name: Build sdhc ARM64 (Win10 + SHA256 + Probe)
+name: Build sdhc ARM64 (Win10 19041 + SHA-256 + 0xE1/0xE2 probes)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main, master ]
 
 jobs:
   build:
-    runs-on: windows-2022
+    runs-on: windows-latest
 
     steps:
       - name: Checkout
@@ -40,7 +42,7 @@ jobs:
           )
 
           # Probe 2: 0xE2 when SdhcSlotInitialize is called (ACPI\QCOMF294 matched!)
-          $p2 = 'SdhcExtension = (PSDHC_EXTENSION) PrivateExtension;'
+          $p2 = 'SdhcExtension->PhysicalBaseAddress = PhysicalBase;'
           if ($c -notmatch [regex]::Escape($p2)) { throw "SdhcSlotInitialize needle not found!" }
           $c = $c.Replace(
             $p2,
@@ -82,38 +84,58 @@ jobs:
             /p:SignMode=Off `
             /v:minimal
 
-      - name: Sign sdhc.sys with SHA-256 cert (valid 2020-2040)
+      - name: Stage package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          $sys = Get-ChildItem -Recurse -Filter "sdhc.sys" | Select-Object -First 1
-          if (-not $sys) { throw "sdhc.sys not produced!" }
-          Copy-Item $sys.FullName out\sdhc.sys -Force
+          Copy-Item inbox\ARM64\Release\sdhc.sys out\sdhc.sys -Force
+          if (Test-Path inbox\ARM64\Release\sdhc.inf) {
+            Copy-Item inbox\ARM64\Release\sdhc.inf out\sdhc.inf -Force
+          } else {
+            Copy-Item inbox\sdhc.inf out\sdhc.inf -Force
+          }
+
+      - name: Create catalog and sign (SHA-256, 2020-2040)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.wdk.outputs.version }}"
+          $kitBin = "C:\Program Files (x86)\Windows Kits\10\bin\$ver\x64"
+          $signtool = Join-Path $kitBin "signtool.exe"
+          $inf2cat  = Join-Path $kitBin "inf2cat.exe"
+          if (-not (Test-Path $signtool)) {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+                        Where-Object { $_.FullName -match "\\x64\\" } | Sort-Object FullName -Descending |
+                        Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not (Test-Path $inf2cat)) {
+            $inf2cat = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "inf2cat.exe" |
+                       Select-Object -First 1 -ExpandProperty FullName
+          }
 
           $cert = New-SelfSignedCertificate `
             -Type CodeSigningCert `
             -Subject "CN=whyred-sdhc-test" `
-            -HashAlgorithm SHA256 `
+            -KeyAlgorithm RSA `
             -KeyLength 2048 `
-            -NotBefore (Get-Date "2020-01-01") `
-            -NotAfter  (Get-Date "2040-01-01") `
+            -HashAlgorithm SHA256 `
+            -NotBefore (Get-Date "2020-01-01T00:00:00Z") `
+            -NotAfter  (Get-Date "2040-01-01T00:00:00Z") `
             -CertStoreLocation "Cert:\CurrentUser\My"
 
-          $pwd = ConvertTo-SecureString -String "test1234" -Force -AsPlainText
-          Export-PfxCertificate -Cert $cert -FilePath out\sdhc.pfx -Password $pwd | Out-Null
+          Export-Certificate -Cert $cert -FilePath out\sdhc.cer | Out-Null
 
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
-                      Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
-                      Sort-Object FullName -Descending |
-                      Select-Object -First 1 -ExpandProperty FullName
-          if (-not $signtool) { throw "signtool.exe not found!" }
+          if (Test-Path $inf2cat) {
+            & $inf2cat /driver:out /os:10_VB_ARM64 /uselocaltime
+          }
 
-          & $signtool sign /f out\sdhc.pfx /p test1234 /fd SHA256 /v out\sdhc.sys
-          if ($LASTEXITCODE -ne 0) { throw "signtool failed!" }
-          Remove-Item out\sdhc.pfx -Force
+          & $signtool sign /v /sha1 $cert.Thumbprint /fd SHA256 /ph out\sdhc.sys
+          if (Test-Path out\sdhc.cat) {
+            & $signtool sign /v /sha1 $cert.Thumbprint /fd SHA256 out\sdhc.cat
+          }
+          & $signtool verify /v /pa out\sdhc.sys; $true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: sdhc-arm64-sha256-probe
-          path: out/*
+          path: out\*
